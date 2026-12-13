@@ -7,3 +7,4 @@ pytest>=8.3
 openai>=1.50
 opencv-python-headless>=4.10
 python-multipart>=0.0.9
+ultralytics>=8.3,<9
