@@ -1,6 +1,10 @@
 
 import uuid
 import mimetypes
+import sys
+import logging
+import importlib
+import importlib.metadata
 
 from pathlib import Path
 from datetime import datetime, timezone
@@ -12,7 +16,9 @@ from fastapi import (
     HTTPException,
     Query,
 )
+
 from fastapi.responses import FileResponse
+from starlette.concurrency import run_in_threadpool
 
 from app.config import UPLOADS, FRAMES, MAX_BYTES
 
@@ -34,6 +40,19 @@ from app.database import (
 from app.services.video import process, SUPPORTED
 
 
+# --------------------------------------------------
+# LOGGING
+# --------------------------------------------------
+
+logging.basicConfig(level=logging.INFO)
+
+logger = logging.getLogger("AEGIS")
+
+
+# --------------------------------------------------
+# FASTAPI APPLICATION
+# --------------------------------------------------
+
 app = FastAPI(
     title="AEGIS Drone Security Analyst",
     description=(
@@ -50,8 +69,14 @@ app = FastAPI(
 
 @app.on_event("startup")
 def startup():
-    """Initialize the SQLite database."""
+    """Initialize the SQLite database and required folders."""
+
+    UPLOADS.mkdir(parents=True, exist_ok=True)
+    FRAMES.mkdir(parents=True, exist_ok=True)
+
     init()
+
+    logger.info("AEGIS application started successfully.")
 
 
 # --------------------------------------------------
@@ -60,6 +85,7 @@ def startup():
 
 @app.get("/health")
 def health():
+
     return {
         "status": "ok",
         "application": "AEGIS Drone Security Analyst",
@@ -68,11 +94,89 @@ def health():
 
 
 # --------------------------------------------------
+# TEMPORARY DEPENDENCY DIAGNOSTICS
+# --------------------------------------------------
+
+@app.get("/debug/dependencies")
+def debug_dependencies():
+    """
+    Temporarily diagnose Python packages on Render.
+    Remove this endpoint after debugging.
+    """
+
+    result = {
+        "python_version": sys.version,
+        "python_executable": sys.executable,
+        "packages": {},
+    }
+
+    packages = [
+        "lap",
+        "ultralytics",
+        "numpy",
+        "opencv-python-headless",
+        "fastapi",
+        "uvicorn",
+    ]
+
+    for package in packages:
+
+        try:
+            result["packages"][package] = (
+                importlib.metadata.version(package)
+            )
+
+        except importlib.metadata.PackageNotFoundError:
+
+            result["packages"][package] = "NOT INSTALLED"
+
+        except Exception as error:
+
+            result["packages"][package] = (
+                f"CHECK FAILED: {error}"
+            )
+
+    # Test actual lap import
+
+    try:
+
+        lap_module = importlib.import_module("lap")
+
+        result["lap_import"] = "SUCCESS"
+        result["lap_location"] = lap_module.__file__
+
+    except Exception as error:
+
+        result["lap_import"] = "FAILED"
+        result["lap_error"] = (
+            f"{type(error).__name__}: {error}"
+        )
+
+    # Test Ultralytics import
+
+    try:
+
+        importlib.import_module("ultralytics")
+
+        result["ultralytics_import"] = "SUCCESS"
+
+    except Exception as error:
+
+        result["ultralytics_import"] = "FAILED"
+        result["ultralytics_error"] = (
+            f"{type(error).__name__}: {error}"
+        )
+
+    return result
+
+
+# --------------------------------------------------
 # LIST ALL VIDEO SESSIONS
 # --------------------------------------------------
 
 @app.get("/sessions")
 def all_sessions():
+
     return sessions()
 
 
@@ -91,23 +195,28 @@ async def upload(
     ext = Path(file.filename or "").suffix.lower()
 
     if ext not in SUPPORTED:
+
         raise HTTPException(
             status_code=400,
             detail="Unsupported video format.",
         )
 
     sid = uuid.uuid4().hex
+
     dest = UPLOADS / (sid + ext)
 
     size = 0
 
     try:
 
+        # ------------------------------------------
         # SAVE UPLOADED VIDEO
+        # ------------------------------------------
 
         with dest.open("wb") as output:
 
             while True:
+
                 chunk = await file.read(1024 * 1024)
 
                 if not chunk:
@@ -116,6 +225,7 @@ async def upload(
                 size += len(chunk)
 
                 if size > MAX_BYTES:
+
                     raise HTTPException(
                         status_code=413,
                         detail="Maximum upload size is 200 MB.",
@@ -124,12 +234,22 @@ async def upload(
                 output.write(chunk)
 
         if size == 0:
+
             raise HTTPException(
                 status_code=400,
                 detail="Empty video.",
             )
 
+        logger.info(
+            "Video uploaded: session=%s filename=%s size=%s bytes",
+            sid,
+            file.filename,
+            size,
+        )
+
+        # ------------------------------------------
         # CREATE DATABASE SESSION
+        # ------------------------------------------
 
         add_session((
             sid,
@@ -142,11 +262,19 @@ async def upload(
             datetime.now(timezone.utc).isoformat(),
         ))
 
-        # PROCESS VIDEO
+        # ------------------------------------------
+        # PROCESS VIDEO IN WORKER THREAD
+        # ------------------------------------------
 
         try:
 
-            result = process(
+            logger.info(
+                "Starting video analysis: session=%s",
+                sid,
+            )
+
+            result = await run_in_threadpool(
+                process,
                 path=dest,
                 sid=sid,
                 frame_dir=FRAMES,
@@ -162,7 +290,17 @@ async def upload(
                 "completed",
             )
 
+            logger.info(
+                "Video analysis completed: session=%s",
+                sid,
+            )
+
         except Exception as error:
+
+            logger.exception(
+                "Video analysis failed: session=%s",
+                sid,
+            )
 
             update_session(
                 sid,
@@ -187,7 +325,23 @@ async def upload(
             **result,
         }
 
+    except HTTPException:
+        raise
+
+    except Exception as error:
+
+        logger.exception(
+            "Upload endpoint failed: session=%s",
+            sid,
+        )
+
+        raise HTTPException(
+            status_code=500,
+            detail=f"Upload failed: {type(error).__name__}: {error}",
+        ) from error
+
     finally:
+
         await file.close()
 
 
@@ -197,11 +351,11 @@ async def upload(
 
 @app.get("/sessions/{sid}")
 def detail(sid: str):
-    """Return all analysis results for one video session."""
 
     current_session = session(sid)
 
     if not current_session:
+
         raise HTTPException(
             status_code=404,
             detail="Session not found.",
@@ -213,8 +367,6 @@ def detail(sid: str):
         "alerts": alerts(sid),
         "detections": tracked_detections(sid),
         "tracking_summary": tracking_summary(sid),
-
-        # SIMULATED TELEMETRY
         "telemetry": telemetry_records(sid),
         "telemetry_summary": telemetry_summary(sid),
     }
@@ -226,9 +378,9 @@ def detail(sid: str):
 
 @app.get("/sessions/{sid}/tracking")
 def tracking_details(sid: str):
-    """Return unique tracked-object counts and detections."""
 
     if not session(sid):
+
         raise HTTPException(
             status_code=404,
             detail="Session not found.",
@@ -250,9 +402,9 @@ def tracking_details(sid: str):
 
 @app.get("/sessions/{sid}/telemetry")
 def get_telemetry(sid: str):
-    """Return simulated telemetry for a video session."""
 
     if not session(sid):
+
         raise HTTPException(
             status_code=404,
             detail="Session not found.",
@@ -275,9 +427,9 @@ def get_telemetry(sid: str):
 
 @app.get("/sessions/{sid}/telemetry/summary")
 def get_telemetry_summary(sid: str):
-    """Return the simulated telemetry summary."""
 
     if not session(sid):
+
         raise HTTPException(
             status_code=404,
             detail="Session not found.",
@@ -298,15 +450,16 @@ def get_telemetry_by_timestamp(
     sid: str,
     timestamp: float,
 ):
-    """Return the nearest telemetry record to a video timestamp."""
 
     if not session(sid):
+
         raise HTTPException(
             status_code=404,
             detail="Session not found.",
         )
 
     if timestamp < 0:
+
         raise HTTPException(
             status_code=400,
             detail="Timestamp cannot be negative.",
@@ -315,6 +468,7 @@ def get_telemetry_by_timestamp(
     record = telemetry_at(sid, timestamp)
 
     if record is None:
+
         raise HTTPException(
             status_code=404,
             detail="No telemetry records found for this session.",
@@ -339,6 +493,7 @@ def video(sid: str):
     current_session = session(sid)
 
     if not current_session:
+
         raise HTTPException(
             status_code=404,
             detail="Session not found.",
@@ -347,6 +502,7 @@ def video(sid: str):
     video_path = Path(current_session["video_path"])
 
     if not video_path.is_file():
+
         raise HTTPException(
             status_code=404,
             detail="Video file missing.",
@@ -370,12 +526,14 @@ def video(sid: str):
 def frame(sid: str, idx: int):
 
     if not session(sid):
+
         raise HTTPException(
             status_code=404,
             detail="Session not found.",
         )
 
     if idx < 0:
+
         raise HTTPException(
             status_code=400,
             detail="Invalid frame index.",
@@ -384,6 +542,7 @@ def frame(sid: str, idx: int):
     frame_path = FRAMES / f"{sid}_{idx:08d}.jpg"
 
     if not frame_path.is_file():
+
         raise HTTPException(
             status_code=404,
             detail="Frame missing.",
