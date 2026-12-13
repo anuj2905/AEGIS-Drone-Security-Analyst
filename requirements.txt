@@ -1,0 +1,9 @@
+fastapi>=0.115,<1
+uvicorn[standard]>=0.30
+streamlit>=1.39
+requests>=2.32
+python-dotenv>=1.0
+pytest>=8.3
+openai>=1.50
+opencv-python-headless>=4.10
+python-multipart>=0.0.9
