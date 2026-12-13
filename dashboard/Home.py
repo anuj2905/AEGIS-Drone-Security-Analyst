@@ -15,7 +15,7 @@ load_dotenv()
 
 API = os.getenv(
     "API_BASE_URL",
-    "http://127.0.0.1:8000"
+    "https://aegis-drone-security-analyst-e8mk.onrender.com"
 ).rstrip("/")
 
 VEHICLES = {"car", "truck", "bus", "motorcycle", "bicycle"}
